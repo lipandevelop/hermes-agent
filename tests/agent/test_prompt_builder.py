@@ -266,6 +266,60 @@ class TestBuildSkillsSystemPrompt:
         assert "Debug Python scripts" in result
         assert "available_skills" in result
 
+    def test_skill_exposure_policy_limits_prompt_to_layer0(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        exposure_file = tmp_path / "skills_exposure.yaml"
+        exposure_file.write_text(
+            "layer0_hot:\n"
+            "  - hot-skill\n"
+            "layer1_domain_packs:\n"
+            "  research:\n"
+            "    - domain-skill\n"
+        )
+        monkeypatch.setenv("HERMES_SKILL_EXPOSURE_FILE", str(exposure_file))
+
+        for name in ["hot-skill", "domain-skill", "cold-skill"]:
+            skill_dir = tmp_path / "skills" / "tools" / name
+            skill_dir.mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text(
+                f"---\nname: {name}\ndescription: {name} description\n---\n"
+            )
+
+        result = build_skills_system_prompt()
+
+        assert "hot-skill" in result
+        assert "domain-skill" not in result
+        assert "cold-skill" not in result
+        assert "Layer 0" in result
+        assert "skills_list" in result
+
+    def test_skill_exposure_policy_can_add_selected_domain_pack(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        exposure_file = tmp_path / "skills_exposure.yaml"
+        exposure_file.write_text(
+            "layer0_hot:\n"
+            "  - hot-skill\n"
+            "layer1_domain_packs:\n"
+            "  research:\n"
+            "    - domain-skill\n"
+        )
+        monkeypatch.setenv("HERMES_SKILL_EXPOSURE_FILE", str(exposure_file))
+        monkeypatch.setenv("HERMES_SKILL_EXPOSURE_PACKS", "research")
+
+        for name in ["hot-skill", "domain-skill", "cold-skill"]:
+            skill_dir = tmp_path / "skills" / "tools" / name
+            skill_dir.mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text(
+                f"---\nname: {name}\ndescription: {name} description\n---\n"
+            )
+
+        result = build_skills_system_prompt()
+
+        assert "hot-skill" in result
+        assert "domain-skill" in result
+        assert "cold-skill" not in result
+        assert "research" in result
+
     def test_deduplicates_skills(self, monkeypatch, tmp_path):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         cat_dir = tmp_path / "skills" / "tools"

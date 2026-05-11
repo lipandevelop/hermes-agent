@@ -894,6 +894,30 @@ class TestTranslateStreamEvent:
         assert chunks_b[0].choices[0].delta.tool_calls[0].index == 1
         assert chunks_c[0].choices[0].delta.tool_calls[0].index == 2
 
+    def test_stream_chunks_always_have_openai_delta_attributes(self):
+        """Reasoning-only / finish-only chunks must not crash run_agent's stream aggregator."""
+        from agent.gemini_cloudcode_adapter import _translate_stream_event
+
+        counter = [0]
+        chunks = _translate_stream_event(
+            {"response": {"candidates": [{
+                "content": {"parts": [{"thought": True, "text": "thinking"}]},
+            }]}},
+            model="m", tool_call_counter=counter,
+        )
+        delta = chunks[0].choices[0].delta
+        assert delta.content is None
+        assert delta.tool_calls is None
+        assert delta.reasoning_content == "thinking"
+
+        chunks = _translate_stream_event(
+            {"response": {"candidates": [{"finishReason": "STOP"}]}},
+            model="m", tool_call_counter=counter,
+        )
+        delta = chunks[-1].choices[0].delta
+        assert delta.content is None
+        assert delta.tool_calls is None
+
     def test_finish_reason_switches_to_tool_calls_when_any_seen(self):
         from agent.gemini_cloudcode_adapter import _translate_stream_event
 
@@ -1047,11 +1071,11 @@ class TestGeminiHttpErrorParsing:
         assert "500" in str(err)
 
     def test_status_code_flows_through_error_classifier(self):
-        """End-to-end: CodeAssistError from a 429 must classify as rate_limit.
+        """End-to-end: capacity 429 is provider overload, not quota exhaustion.
 
-        This is the whole point of adding status_code to CodeAssistError —
-        _extract_status_code must see it and FailoverReason.rate_limit must
-        fire, so the main loop triggers fallback_providers.
+        _extract_status_code must still see 429, but MODEL_CAPACITY_EXHAUSTED
+        should fail over without rotating/parking the whole Google OAuth
+        credential while /gquota may still have request quota remaining.
         """
         from agent.gemini_cloudcode_adapter import _gemini_http_error
         from agent.error_classifier import classify_api_error, FailoverReason
@@ -1076,7 +1100,9 @@ class TestGeminiHttpErrorParsing:
             err, provider="google-gemini-cli", model="gemini-2.5-pro",
         )
         assert classified.status_code == 429
-        assert classified.reason == FailoverReason.rate_limit
+        assert classified.reason == FailoverReason.overloaded
+        assert classified.should_rotate_credential is False
+        assert classified.should_fallback is True
 
 
 # =============================================================================

@@ -162,6 +162,7 @@ PROVIDER_TO_MODELS_DEV: Dict[str, str] = {
     "fireworks": "fireworks-ai",
     "huggingface": "huggingface",
     "gemini": "google",
+    "google-gemini-cli": "google",
     "google": "google",
     "xai": "xai",
     "xiaomi": "xiaomi",

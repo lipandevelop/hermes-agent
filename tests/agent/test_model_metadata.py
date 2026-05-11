@@ -238,6 +238,30 @@ class TestDefaultContextLengths:
 
 
 # =========================================================================
+# google-gemini-cli context-window resolution (Cloud Code Assist marker URL)
+# =========================================================================
+
+class TestGoogleGeminiCliContextLength:
+    def test_cloudcode_marker_url_is_known_provider(self):
+        from agent.model_metadata import _infer_provider_from_url, _is_known_provider_base_url
+
+        assert _infer_provider_from_url("cloudcode-pa://google") == "google-gemini-cli"
+        assert _is_known_provider_base_url("cloudcode-pa://google") is True
+
+    def test_uses_google_models_dev_metadata_not_probe_down_fallback(self):
+        from agent.model_metadata import get_model_context_length
+
+        with patch("agent.model_metadata.get_cached_context_length", return_value=None), \
+             patch("agent.models_dev.lookup_models_dev_context", return_value=1_048_576):
+            ctx = get_model_context_length(
+                model="gemini-3.1-pro-preview",
+                base_url="cloudcode-pa://google",
+                provider="google-gemini-cli",
+            )
+        assert ctx == 1_048_576
+
+
+# =========================================================================
 # Codex OAuth context-window resolution (provider="openai-codex")
 # =========================================================================
 

@@ -27,6 +27,12 @@ class MockTransportError(Exception):
     pass
 
 
+class MockCodeAssistCapacityError(Exception):
+    status_code = 429
+    code = "code_assist_capacity_exhausted"
+    details = {"reason": "MODEL_CAPACITY_EXHAUSTED"}
+
+
 class ReadTimeout(MockTransportError):
     pass
 
@@ -250,6 +256,14 @@ class TestClassifyApiError:
         e = MockAPIError("Too Many Requests", status_code=429)
         result = classify_api_error(e)
         assert result.reason == FailoverReason.rate_limit
+        assert result.should_fallback is True
+
+    def test_code_assist_capacity_429_is_overload_not_credential_rate_limit(self):
+        e = MockCodeAssistCapacityError("Gemini capacity exhausted for gemini-3.1-pro-preview")
+        result = classify_api_error(e, provider="google-gemini-cli", model="gemini-3.1-pro-preview")
+        assert result.reason == FailoverReason.overloaded
+        assert result.retryable is True
+        assert result.should_rotate_credential is False
         assert result.should_fallback is True
 
     def test_alibaba_rate_increased_too_quickly(self):

@@ -490,7 +490,7 @@ class ChatCompletionsTransport(ProviderTransport):
             provider_data["reasoning_details"] = rd
 
         return NormalizedResponse(
-            content=msg.content,
+            content=getattr(msg, "content", None),
             tool_calls=tool_calls,
             finish_reason=finish_reason,
             reasoning=reasoning,

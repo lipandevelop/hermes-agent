@@ -61,6 +61,16 @@ SAMPLE_REGISTRY = {
             },
         },
     },
+    "google": {
+        "id": "google",
+        "name": "Google Gemini",
+        "models": {
+            "gemini-3.1-pro-preview": {
+                "id": "gemini-3.1-pro-preview",
+                "limit": {"context": 1048576, "output": 65536},
+            },
+        },
+    },
     "audio-only": {
         "id": "audio-only",
         "models": {
@@ -92,6 +102,9 @@ class TestProviderMapping:
     def test_openai_codex_mapped_to_openai(self):
         assert PROVIDER_TO_MODELS_DEV["openai"] == "openai"
         assert PROVIDER_TO_MODELS_DEV["openai-codex"] == "openai"
+
+    def test_google_gemini_cli_mapped_to_google(self):
+        assert PROVIDER_TO_MODELS_DEV["google-gemini-cli"] == "google"
 
 
 class TestExtractContext:
@@ -143,6 +156,11 @@ class TestLookupModelsDevContext:
         assert lookup_models_dev_context("anthropic", "claude-opus-4-6") == 1000000
         # GitHub Copilot: only 128K for same model
         assert lookup_models_dev_context("copilot", "claude-opus-4.6") == 128000
+
+    @patch("agent.models_dev.fetch_models_dev")
+    def test_google_gemini_cli_uses_google_metadata(self, mock_fetch):
+        mock_fetch.return_value = SAMPLE_REGISTRY
+        assert lookup_models_dev_context("google-gemini-cli", "gemini-3.1-pro-preview") == 1048576
 
     @patch("agent.models_dev.fetch_models_dev")
     def test_zero_context_filtered(self, mock_fetch):

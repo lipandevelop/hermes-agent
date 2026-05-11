@@ -422,6 +422,24 @@ def classify_api_error(
         defaults.update(overrides)
         return ClassifiedError(**defaults)
 
+    # Gemini Code Assist can return 429 RESOURCE_EXHAUSTED for model-capacity
+    # hot spots while /gquota still shows request quota remaining. Treat that
+    # as provider/model overload, not credential exhaustion; otherwise Hermes
+    # parks the whole Google OAuth credential for the generic 1h 429 TTL after
+    # one or two messages.
+    adapter_code = str(getattr(error, "code", "") or "").strip().lower()
+    adapter_details = getattr(error, "details", None)
+    adapter_reason = ""
+    if isinstance(adapter_details, dict):
+        adapter_reason = str(adapter_details.get("reason") or "").strip().lower()
+    if adapter_code == "code_assist_capacity_exhausted" or adapter_reason == "model_capacity_exhausted":
+        return _result(
+            FailoverReason.overloaded,
+            retryable=True,
+            should_rotate_credential=False,
+            should_fallback=True,
+        )
+
     # ── 1. Provider-specific patterns (highest priority) ────────────
 
     # Anthropic thinking block signature invalid (400).

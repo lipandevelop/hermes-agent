@@ -52,6 +52,17 @@ class TestNonFileInputs:
     def test_slash_command_with_args(self):
         assert _detect_file_drop("/config set key value") is None
 
+    def test_long_goal_command_with_absolute_path_arg_is_not_file_drop(self):
+        cmd = (
+            "/goal staying on model gpt 5.5, implement the war room schema "
+            "in accordance with /home/li/Documents/HERMES_WAR_ROOM_SCHEMA_2026-05-08.md"
+        )
+        assert _detect_file_drop(cmd) is None
+
+    def test_long_unknown_slash_command_does_not_raise_file_name_too_long(self):
+        cmd = "/xyz " + ("a" * 300) + " /home/li/Documents/file.md"
+        assert _detect_file_drop(cmd) is None
+
     def test_empty_string(self):
         assert _detect_file_drop("") is None
 

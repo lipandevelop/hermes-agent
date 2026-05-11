@@ -575,6 +575,94 @@ def clear_skills_system_prompt_cache(*, clear_snapshot: bool = False) -> None:
             logger.debug("Could not remove skills prompt snapshot: %s", e)
 
 
+def _skill_exposure_policy_path() -> Path | None:
+    """Return the configured skill exposure policy path, if one exists.
+
+    Li's Command-node policy lives outside HERMES_HOME in /home/li/docs/hermes.
+    The env var keeps tests and non-Li profiles from depending on that path.
+    """
+    override = os.getenv("HERMES_SKILL_EXPOSURE_FILE", "").strip()
+    if override:
+        path = Path(override).expanduser()
+        return path if path.exists() else None
+
+    configured_home = os.getenv("HERMES_HOME", "").strip()
+    if configured_home and Path(configured_home).expanduser() != Path.home() / ".hermes":
+        return None
+
+    default_path = Path("/home/li/docs/hermes/skills_exposure.yaml")
+    return default_path if default_path.exists() else None
+
+
+def _load_skill_exposure_policy() -> dict | None:
+    """Load the optional three-layer skill exposure policy.
+
+    When present, the system prompt should expose Layer 0 plus explicitly
+    selected Layer 1 packs only. The full registry remains accessible via the
+    skills tools, but it is not injected as ordinary prompt competition.
+    """
+    if os.getenv("HERMES_SKILL_EXPOSURE_MODE", "").strip().lower() in {"off", "disabled", "none"}:
+        return None
+
+    path = _skill_exposure_policy_path()
+    if path is None:
+        return None
+
+    try:
+        import yaml
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except Exception as e:
+        logger.warning("Could not load skill exposure policy %s: %s", path, e)
+        return None
+
+    if not isinstance(data, dict):
+        return None
+
+    def _clean_list(value) -> list[str]:
+        if not isinstance(value, list):
+            return []
+        return [str(item).strip() for item in value if str(item).strip()]
+
+    layer0 = _clean_list(data.get("layer0_hot"))
+    packs = data.get("layer1_domain_packs") or {}
+    if not layer0 or not isinstance(packs, dict):
+        return None
+
+    selected_pack_names = [
+        name.strip()
+        for name in os.getenv("HERMES_SKILL_EXPOSURE_PACKS", "").split(",")
+        if name.strip()
+    ]
+    allowed = set(layer0)
+    selected_packs: list[str] = []
+    for pack_name in selected_pack_names:
+        pack_skills = _clean_list(packs.get(pack_name))
+        if pack_skills:
+            allowed.update(pack_skills)
+            selected_packs.append(pack_name)
+
+    try:
+        stat = path.stat()
+        fingerprint = (str(path), stat.st_mtime_ns, stat.st_size, tuple(selected_packs))
+    except OSError:
+        fingerprint = (str(path), 0, 0, tuple(selected_packs))
+
+    return {
+        "allowed": allowed,
+        "layer0_count": len(layer0),
+        "selected_packs": selected_packs,
+        "fingerprint": fingerprint,
+        "path": str(path),
+    }
+
+
+def _skill_allowed_by_exposure_policy(entry: dict, policy: dict | None) -> bool:
+    if not policy:
+        return True
+    allowed = policy.get("allowed") or set()
+    return entry.get("frontmatter_name") in allowed or entry.get("skill_name") in allowed
+
+
 def _build_skills_manifest(skills_dir: Path) -> dict[str, list[int]]:
     """Build an mtime/size manifest of all SKILL.md and DESCRIPTION.md files."""
     manifest: dict[str, list[int]] = {}
@@ -729,6 +817,7 @@ def build_skills_system_prompt(
     """
     skills_dir = get_skills_dir()
     external_dirs = get_all_skills_dirs()[1:]  # skip local (index 0)
+    exposure_policy = _load_skill_exposure_policy()
 
     if not skills_dir.exists() and not external_dirs:
         return ""
@@ -750,6 +839,7 @@ def build_skills_system_prompt(
         tuple(sorted(str(ts) for ts in (available_toolsets or set()))),
         _platform_hint,
         tuple(sorted(disabled)),
+        exposure_policy.get("fingerprint") if exposure_policy else None,
     )
     with _SKILLS_PROMPT_CACHE_LOCK:
         cached = _SKILLS_PROMPT_CACHE.get(cache_key)
@@ -776,6 +866,8 @@ def build_skills_system_prompt(
                 continue
             if frontmatter_name in disabled or skill_name in disabled:
                 continue
+            if not _skill_allowed_by_exposure_policy(entry, exposure_policy):
+                continue
             if not _skill_should_show(
                 entry.get("conditions") or {},
                 available_tools,
@@ -800,6 +892,8 @@ def build_skills_system_prompt(
                 continue
             skill_name = entry["skill_name"]
             if entry["frontmatter_name"] in disabled or skill_name in disabled:
+                continue
+            if not _skill_allowed_by_exposure_policy(entry, exposure_policy):
                 continue
             if not _skill_should_show(
                 extract_skill_conditions(frontmatter),
@@ -856,6 +950,8 @@ def build_skills_system_prompt(
                     continue
                 if frontmatter_name in disabled or skill_name in disabled:
                     continue
+                if not _skill_allowed_by_exposure_policy(entry, exposure_policy):
+                    continue
                 if not _skill_should_show(
                     extract_skill_conditions(frontmatter),
                     available_tools,
@@ -904,9 +1000,21 @@ def build_skills_system_prompt(
                 else:
                     index_lines.append(f"    - {name}")
 
+        exposure_notice = ""
+        if exposure_policy:
+            selected = exposure_policy.get("selected_packs") or []
+            pack_text = ", ".join(selected) if selected else "none"
+            exposure_notice = (
+                "Skill exposure policy active: this prompt lists Layer 0 hot-core skills "
+                "plus selected Layer 1 domain packs only "
+                f"(selected packs: {pack_text}). Use skills_list for the cold searchable registry "
+                "or when a missing domain pack is needed.\n"
+            )
+
         result = (
             "## Skills (mandatory)\n"
-            "Before replying, scan the skills below. If a skill matches or is even partially relevant "
+            + exposure_notice
+            + "Before replying, scan the skills below. If a skill matches or is even partially relevant "
             "to your task, you MUST load it with skill_view(name) and follow its instructions. "
             "Err on the side of loading — it is always better to have context you don't need "
             "than to miss critical steps, pitfalls, or established workflows. "

@@ -23,7 +23,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
-from typing import List, NamedTuple, Optional
+from typing import Any, Dict, List, NamedTuple, Optional
 
 from hermes_cli.providers import (
     custom_provider_slug,
@@ -886,6 +886,20 @@ def switch_model(
             "message": f"Could not validate `{new_model}`: {e}",
         }
 
+    # Override rejection if model is in the dashboard card matrix. This keeps
+    # `/model` assignability in lockstep with the visible Models cards and lets
+    # Li use provider-supported slugs before static /models discovery catches up.
+    if not validation.get("accepted"):
+        for card in _dashboard_model_matrix_from_config():
+            if new_model == card.get("model") and target_provider in (card.get("available_providers") or []):
+                validation = {
+                    "accepted": True,
+                    "persist": True,
+                    "recognized": False,
+                    "message": validation.get("message", ""),
+                }
+                break
+
     # Override rejection if model is in the user's saved provider config.
     # API /v1/models may not list cloud/aliased models even though the server supports them.
     if not validation.get("accepted"):
@@ -984,6 +998,94 @@ def switch_model(
 # ---------------------------------------------------------------------------
 # Authenticated providers listing (for /model no-args display)
 # ---------------------------------------------------------------------------
+
+def _dashboard_model_matrix_from_config() -> List[Dict[str, Any]]:
+    """Return Li/dashboard model-card allowlist from config, if configured.
+
+    This intentionally lives in model_switch, not only web_server, because the
+    CLI `/model` picker and dashboard must expose the same assignable models.
+    """
+    try:
+        from hermes_cli.config import load_config
+        cfg = load_config()
+    except Exception:
+        return []
+    dashboard_cfg = cfg.get("dashboard") if isinstance(cfg, dict) else {}
+    if not isinstance(dashboard_cfg, dict):
+        return []
+    models_cfg = dashboard_cfg.get("models")
+    if not isinstance(models_cfg, dict):
+        return []
+    raw_cards = models_cfg.get("cards") or models_cfg.get("allowed_cards") or []
+    if not isinstance(raw_cards, list):
+        return []
+
+    cards: List[Dict[str, Any]] = []
+    for raw in raw_cards:
+        if not isinstance(raw, dict):
+            continue
+        model = str(raw.get("model") or "").strip()
+        provider = str(raw.get("provider") or "").strip()
+        if not model or not provider:
+            continue
+        available = raw.get("available_providers") or raw.get("providers") or [provider]
+        if isinstance(available, str):
+            available = [available]
+        if not isinstance(available, list):
+            available = [provider]
+        clean_available: List[str] = []
+        for item in available:
+            item_s = str(item or "").strip()
+            if item_s and item_s not in clean_available:
+                clean_available.append(item_s)
+        if provider not in clean_available:
+            clean_available.insert(0, provider)
+        cards.append({"model": model, "provider": provider, "available_providers": clean_available})
+    return cards
+
+
+def filter_providers_to_dashboard_model_matrix(providers: List[dict]) -> List[dict]:
+    """Filter/enrich provider rows to match dashboard.models.cards.
+
+    If no dashboard allowlist is configured, return providers unchanged.  If it
+    is configured, every listed model is exposed through the listed provider(s)
+    even when the provider's static curated list has not caught up yet.
+    """
+    cards = _dashboard_model_matrix_from_config()
+    if not cards:
+        return providers
+
+    wanted_by_provider: Dict[str, List[str]] = {}
+    for card in cards:
+        model = card["model"]
+        for provider in card["available_providers"]:
+            wanted_by_provider.setdefault(provider, [])
+            if model not in wanted_by_provider[provider]:
+                wanted_by_provider[provider].append(model)
+
+    provider_lookup = {str(p.get("slug") or ""): p for p in providers if isinstance(p, dict)}
+    filtered: List[dict] = []
+    for provider, wanted_models in wanted_by_provider.items():
+        entry = dict(provider_lookup.get(provider) or {})
+        if not entry:
+            entry = {
+                "slug": provider,
+                "name": get_label(provider),
+                "is_current": False,
+                "is_user_defined": False,
+                "source": "dashboard-config",
+            }
+        current_models = [str(m) for m in (entry.get("models") or [])]
+        ordered_models = [m for m in wanted_models if m in current_models]
+        ordered_models.extend([m for m in wanted_models if m not in ordered_models])
+        entry["models"] = ordered_models
+        entry["total_models"] = len(ordered_models)
+        filtered.append(entry)
+
+    rank = {str(p.get("slug") or ""): i for i, p in enumerate(providers) if isinstance(p, dict)}
+    filtered.sort(key=lambda p: rank.get(str(p.get("slug") or ""), 10_000))
+    return filtered
+
 
 def list_authenticated_providers(
     current_provider: str = "",
@@ -1260,6 +1362,15 @@ def list_authenticated_providers(
         else:
             # Use curated list — look up by Hermes slug, fall back to overlay key
             model_ids = curated.get(hermes_slug, []) or curated.get(pid, [])
+            # OpenAI Codex OAuth is Li's ChatGPT-backed OpenAI surface.  The
+            # dashboard picker should expose the normal OpenAI lineup there too,
+            # not just Codex-special slugs, while preserving Codex-first order.
+            if hermes_slug == "openai-codex":
+                merged_model_ids = []
+                for _mid in list(model_ids) + list(curated.get("openai", [])):
+                    if _mid and _mid not in merged_model_ids:
+                        merged_model_ids.append(_mid)
+                model_ids = merged_model_ids
             # Merge with models.dev for preferred providers (same rationale as above).
             if hermes_slug in _MODELS_DEV_PREFERRED:
                 model_ids = _merge_with_models_dev(hermes_slug, model_ids)
@@ -1601,5 +1712,6 @@ def list_authenticated_providers(
 
     # Sort: current provider first, then by model count descending
     results.sort(key=lambda r: (not r["is_current"], -r["total_models"]))
+    results = filter_providers_to_dashboard_model_matrix(results)
 
     return results

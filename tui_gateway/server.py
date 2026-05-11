@@ -4732,7 +4732,7 @@ def _(rid, params: dict) -> dict:
 @method("model.options")
 def _(rid, params: dict) -> dict:
     try:
-        from hermes_cli.model_switch import list_authenticated_providers
+        from hermes_cli.model_switch import list_authenticated_providers, _dashboard_model_matrix_from_config
         from hermes_cli.models import CANONICAL_PROVIDERS, _PROVIDER_LABELS
 
         session = _sessions.get(params.get("session_id", ""))
@@ -4774,36 +4774,42 @@ def _(rid, params: dict) -> dict:
             if p["slug"] not in canonical_slugs:
                 authed_extra.append(p)
 
-        # Build final list in CANONICAL_PROVIDERS order, merging auth data
-        from hermes_cli.auth import PROVIDER_REGISTRY as _auth_reg
+        # Build final list in CANONICAL_PROVIDERS order, merging auth data.
+        # If dashboard.models.cards is configured, use its provider/model matrix
+        # as the authoritative /model surface so CLI assignment matches the
+        # dashboard cards exactly instead of re-expanding every canonical row.
         ordered: list = []
-        for entry in CANONICAL_PROVIDERS:
-            if entry.slug in authed_map:
-                ordered.append(authed_map[entry.slug])
-            else:
-                pconfig = _auth_reg.get(entry.slug)
-                auth_type = pconfig.auth_type if pconfig else "api_key"
-                key_env = pconfig.api_key_env_vars[0] if (pconfig and pconfig.api_key_env_vars) else ""
-                if auth_type == "api_key" and key_env:
-                    warning = f"paste {key_env} to activate"
+        if _dashboard_model_matrix_from_config():
+            ordered = authenticated
+        else:
+            from hermes_cli.auth import PROVIDER_REGISTRY as _auth_reg
+            for entry in CANONICAL_PROVIDERS:
+                if entry.slug in authed_map:
+                    ordered.append(authed_map[entry.slug])
                 else:
-                    warning = f"run `hermes model` to configure ({auth_type})"
-                ordered.append({
-                    "slug": entry.slug,
-                    "name": _PROVIDER_LABELS.get(entry.slug, entry.label),
-                    "is_current": entry.slug == current_provider,
-                    "is_user_defined": False,
-                    "models": [],
-                    "total_models": 0,
-                    "source": "built-in",
-                    "authenticated": False,
-                    "auth_type": auth_type,
-                    "key_env": key_env,
-                    "warning": warning,
-                })
+                    pconfig = _auth_reg.get(entry.slug)
+                    auth_type = pconfig.auth_type if pconfig else "api_key"
+                    key_env = pconfig.api_key_env_vars[0] if (pconfig and pconfig.api_key_env_vars) else ""
+                    if auth_type == "api_key" and key_env:
+                        warning = f"paste {key_env} to activate"
+                    else:
+                        warning = f"run `hermes model` to configure ({auth_type})"
+                    ordered.append({
+                        "slug": entry.slug,
+                        "name": _PROVIDER_LABELS.get(entry.slug, entry.label),
+                        "is_current": entry.slug == current_provider,
+                        "is_user_defined": False,
+                        "models": [],
+                        "total_models": 0,
+                        "source": "built-in",
+                        "authenticated": False,
+                        "auth_type": auth_type,
+                        "key_env": key_env,
+                        "warning": warning,
+                    })
 
-        # Append user-defined/custom providers not in canonical list
-        ordered.extend(authed_extra)
+            # Append user-defined/custom providers not in canonical list
+            ordered.extend(authed_extra)
 
         return _ok(
             rid,

@@ -1435,7 +1435,13 @@ def _resolve_attachment_path(raw_path: str) -> Path | None:
     except Exception:
         resolved = path
 
-    if not resolved.exists() or not resolved.is_file():
+    try:
+        if not resolved.exists() or not resolved.is_file():
+            return None
+    except OSError:
+        # Very long slash-command-looking input such as "/goal ... /home/..."
+        # can reach this helper before command dispatch.  Treat unstatable
+        # candidates as non-files instead of dropping the whole user message.
         return None
     return resolved
 
@@ -1517,6 +1523,15 @@ def _detect_file_drop(user_input: str) -> "dict | None":
     )
     if not starts_like_path:
         return None
+
+    # Known slash commands such as /goal and /config are control-plane input,
+    # not attachment candidates.  Returning None lets process_loop dispatch the
+    # command instead of probing the whole line as an absolute path.
+    try:
+        if _looks_like_slash_command(stripped):
+            return None
+    except Exception:
+        pass
 
     direct_path = _resolve_attachment_path(stripped)
     if direct_path is not None:
@@ -9430,8 +9445,33 @@ class HermesCLI:
                 and getattr(self.agent, "session_id", None)
                 and self.agent.session_id != self.session_id
             ):
-                self.session_id = self.agent.session_id
+                old_session_id = self.session_id
+                new_session_id = self.agent.session_id
+                self.session_id = new_session_id
                 self._pending_title = None
+                # Preserve an active /goal across auto-compression session splits.
+                # GoalManager state is keyed by session_id; without migration the
+                # next post-turn hook rebinds to the child session, sees no goal,
+                # and the autonomous loop silently stalls at the prompt.
+                try:
+                    from hermes_cli.goals import load_goal, save_goal
+                    manager_goal = None
+                    try:
+                        manager_goal = getattr(getattr(self, "_goal_manager", None), "state", None)
+                    except Exception:
+                        manager_goal = None
+                    parent_goal = manager_goal or load_goal(old_session_id)
+                    child_goal = load_goal(new_session_id)
+                    if parent_goal is not None and child_goal is None and parent_goal.status in ("active", "paused", "done"):
+                        save_goal(new_session_id, parent_goal)
+                        self._goal_manager = None
+                except Exception as _goal_migrate_exc:
+                    logging.debug(
+                        "goal migration across compression split failed %s -> %s: %s",
+                        old_session_id,
+                        new_session_id,
+                        _goal_migrate_exc,
+                    )
 
             # Get the final response
             response = result.get("final_response", "") if result else ""

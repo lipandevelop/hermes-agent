@@ -957,6 +957,94 @@ _AUX_TASK_SLOTS: Tuple[str, ...] = (
 )
 
 
+def _dashboard_model_matrix(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Optional dashboard model allowlist.
+
+    Config shape:
+      dashboard:
+        models:
+          cards:
+            - model: gpt-5.5
+              provider: openai-codex
+              available_providers: [openai-codex]
+
+    When absent, dashboard/model picker behavior remains normal.
+    """
+    dashboard_cfg = cfg.get("dashboard") if isinstance(cfg, dict) else {}
+    if not isinstance(dashboard_cfg, dict):
+        return []
+    models_cfg = dashboard_cfg.get("models")
+    if not isinstance(models_cfg, dict):
+        return []
+    raw_cards = models_cfg.get("cards") or models_cfg.get("allowed_cards") or []
+    if not isinstance(raw_cards, list):
+        return []
+
+    cards: List[Dict[str, Any]] = []
+    for raw in raw_cards:
+        if not isinstance(raw, dict):
+            continue
+        model = str(raw.get("model") or "").strip()
+        provider = str(raw.get("provider") or "").strip()
+        if not model or not provider:
+            continue
+        available = raw.get("available_providers") or raw.get("providers") or [provider]
+        if isinstance(available, str):
+            available = [available]
+        if not isinstance(available, list):
+            available = [provider]
+        clean_available = []
+        for item in available:
+            item_s = str(item or "").strip()
+            if item_s and item_s not in clean_available:
+                clean_available.append(item_s)
+        if provider not in clean_available:
+            clean_available.insert(0, provider)
+        cards.append({"model": model, "provider": provider, "available_providers": clean_available})
+    return cards
+
+
+def _filter_model_options_for_dashboard(providers: List[Dict[str, Any]], cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    cards = _dashboard_model_matrix(cfg)
+    if not cards:
+        return providers
+
+    wanted_by_provider: Dict[str, List[str]] = {}
+    for card in cards:
+        model = card["model"]
+        for provider in card["available_providers"]:
+            wanted_by_provider.setdefault(provider, [])
+            if model not in wanted_by_provider[provider]:
+                wanted_by_provider[provider].append(model)
+
+    filtered: List[Dict[str, Any]] = []
+    seen_providers: set[str] = set()
+    provider_lookup = {str(p.get("slug") or ""): p for p in providers if isinstance(p, dict)}
+    for provider, wanted_models in wanted_by_provider.items():
+        entry = dict(provider_lookup.get(provider) or {})
+        if not entry:
+            entry = {
+                "slug": provider,
+                "name": provider,
+                "is_current": False,
+                "is_user_defined": False,
+                "source": "dashboard-config",
+            }
+        current_models = [str(m) for m in (entry.get("models") or [])]
+        ordered_models = [m for m in wanted_models if m in current_models]
+        ordered_models.extend([m for m in wanted_models if m not in ordered_models])
+        entry["models"] = ordered_models
+        entry["total_models"] = len(ordered_models)
+        filtered.append(entry)
+        seen_providers.add(provider)
+
+    # Preserve authenticated-provider ordering where possible, then append any
+    # dashboard-config-only providers in matrix order.
+    rank = {str(p.get("slug") or ""): i for i, p in enumerate(providers) if isinstance(p, dict)}
+    filtered.sort(key=lambda p: rank.get(str(p.get("slug") or ""), 10_000))
+    return filtered
+
+
 @app.get("/api/model/options")
 def get_model_options():
     """Return authenticated providers + their curated model lists.
@@ -995,6 +1083,7 @@ def get_model_options():
             custom_providers=custom_providers,
             max_models=50,
         )
+        providers = _filter_model_options_for_dashboard(providers, cfg)
         return {
             "providers": providers,
             "model": current_model,
@@ -1434,6 +1523,14 @@ _OAUTH_PROVIDER_CATALOG: tuple[Dict[str, Any], ...] = (
         "status_fn": None,  # dispatched via auth.get_codex_auth_status
     },
     {
+        "id": "google-gemini-cli",
+        "name": "Google Gemini CLI",
+        "flow": "external",
+        "cli_command": "hermes auth add google-gemini-cli",
+        "docs_url": "https://github.com/google-gemini/gemini-cli",
+        "status_fn": None,  # dispatched via auth.get_gemini_oauth_auth_status
+    },
+    {
         "id": "qwen-oauth",
         "name": "Qwen (via Qwen CLI)",
         "flow": "external",
@@ -1481,6 +1578,18 @@ def _resolve_provider_status(provider_id: str, status_fn) -> Dict[str, Any]:
                 "expires_at": None,
                 "has_refresh_token": False,
                 "last_refresh": raw.get("last_refresh"),
+            }
+        if provider_id == "google-gemini-cli":
+            raw = hauth.get_gemini_oauth_auth_status()
+            return {
+                "logged_in": bool(raw.get("logged_in")),
+                "source": raw.get("source") or "google-oauth",
+                "source_label": raw.get("auth_file") or "Gemini CLI",
+                "token_preview": _truncate_token(raw.get("api_key")),
+                "expires_at": raw.get("expires_at_ms"),
+                "has_refresh_token": False,
+                "email": raw.get("email") or "",
+                "project_id": raw.get("project_id") or "",
             }
         if provider_id == "qwen-oauth":
             raw = hauth.get_qwen_auth_status()
@@ -2796,11 +2905,8 @@ async def get_models_analytics(days: int = 30):
         """, (cutoff,))
         rows = [dict(r) for r in cur.fetchall()]
 
-        models = []
-        for row in rows:
-            provider = row.get("billing_provider") or ""
-            model_name = row["model"]
-            caps = {}
+        def _capabilities_for(provider: str, model_name: str) -> Dict[str, Any]:
+            caps: Dict[str, Any] = {}
             try:
                 from agent.models_dev import get_model_capabilities
                 mc = get_model_capabilities(provider=provider, model=model_name)
@@ -2815,6 +2921,14 @@ async def get_models_analytics(days: int = 30):
                     }
             except Exception:
                 pass
+            return caps
+
+        models = []
+        seen_catalog: set[tuple[str, str]] = set()
+        for row in rows:
+            provider = row.get("billing_provider") or ""
+            model_name = row["model"]
+            seen_catalog.add((provider, model_name))
 
             models.append({
                 "model": model_name,
@@ -2830,8 +2944,150 @@ async def get_models_analytics(days: int = 30):
                 "tool_calls": row["tool_calls"],
                 "last_used_at": row["last_used_at"],
                 "avg_tokens_per_session": row["avg_tokens_per_session"],
-                "capabilities": caps,
+                "capabilities": _capabilities_for(provider, model_name),
             })
+
+        # The Models page is also a model assignment surface. Include zero-usage
+        # cards for every model exposed by authenticated/configured providers so
+        # available providers (notably Anthropic subscription/API OAuth) are
+        # visible even before they have session analytics in this period.
+        try:
+            from hermes_cli.model_switch import list_authenticated_providers
+
+            cfg = load_config()
+            model_cfg = cfg.get("model", {})
+            if isinstance(model_cfg, dict):
+                current_model = model_cfg.get("default", model_cfg.get("name", "")) or ""
+                current_provider = model_cfg.get("provider", "") or ""
+                current_base_url = model_cfg.get("base_url", "") or ""
+            else:
+                current_model = str(model_cfg) if model_cfg else ""
+                current_provider = ""
+                current_base_url = ""
+
+            user_providers = cfg.get("providers") if isinstance(cfg.get("providers"), dict) else {}
+            custom_providers = (
+                cfg.get("custom_providers")
+                if isinstance(cfg.get("custom_providers"), list)
+                else []
+            )
+            for provider_entry in list_authenticated_providers(
+                current_provider=current_provider,
+                current_base_url=current_base_url,
+                current_model=current_model,
+                user_providers=user_providers,
+                custom_providers=custom_providers,
+                max_models=50,
+            ):
+                provider = provider_entry.get("slug") or ""
+                for model_name in provider_entry.get("models") or []:
+                    key = (provider, model_name)
+                    if not provider or not model_name or key in seen_catalog:
+                        continue
+                    seen_catalog.add(key)
+                    models.append({
+                        "model": model_name,
+                        "provider": provider,
+                        "input_tokens": 0,
+                        "output_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "reasoning_tokens": 0,
+                        "estimated_cost": 0,
+                        "actual_cost": 0,
+                        "sessions": 0,
+                        "api_calls": 0,
+                        "tool_calls": 0,
+                        "last_used_at": None,
+                        "avg_tokens_per_session": 0,
+                        "capabilities": _capabilities_for(provider, model_name),
+                    })
+        except Exception:
+            _log.exception("Failed to append authenticated provider model catalog")
+
+        # The dashboard Models page renders cards, not provider rows.  Collapse
+        # same-model duplicates that arise when historical analytics rows have
+        # blank billing_provider or when multiple authenticated backends expose
+        # the same model slug (e.g. GPT via Codex+Copilot, Gemini via
+        # Google+Copilot).  Keep one selectable canonical card while preserving
+        # all provider origins in available_providers for future UI use.
+        def _provider_rank(provider: str, model_name: str) -> int:
+            p = (provider or "").strip()
+            m = (model_name or "").strip().lower()
+            if p == "openai-codex" and (m.startswith("gpt-") or "codex" in m or m.startswith("o")):
+                return 0
+            if p == "google-gemini-cli" and m.startswith("gemini"):
+                return 0
+            if p == "anthropic" and (m.startswith("claude") or "anthropic/claude" in m):
+                return 0
+            if p:
+                return 10
+            return 99
+
+        collapsed: Dict[str, Dict[str, Any]] = {}
+        for card in models:
+            model_name = str(card.get("model") or "")
+            if not model_name:
+                continue
+            provider = str(card.get("provider") or "")
+            existing = collapsed.get(model_name)
+            if existing is None:
+                card["available_providers"] = [provider] if provider else []
+                collapsed[model_name] = card
+                continue
+
+            providers = set(existing.get("available_providers") or [])
+            if provider:
+                providers.add(provider)
+            existing["available_providers"] = sorted(providers)
+
+            # Merge usage metrics into the surviving card.
+            for field in (
+                "input_tokens", "output_tokens", "cache_read_tokens",
+                "reasoning_tokens", "estimated_cost", "actual_cost",
+                "sessions", "api_calls", "tool_calls",
+            ):
+                existing[field] = (existing.get(field) or 0) + (card.get(field) or 0)
+            if card.get("last_used_at") and (
+                not existing.get("last_used_at") or card["last_used_at"] > existing["last_used_at"]
+            ):
+                existing["last_used_at"] = card["last_used_at"]
+            if (card.get("avg_tokens_per_session") or 0) and not (existing.get("avg_tokens_per_session") or 0):
+                existing["avg_tokens_per_session"] = card.get("avg_tokens_per_session")
+
+            # Prefer the canonical selectable provider for the model family.
+            if _provider_rank(provider, model_name) < _provider_rank(str(existing.get("provider") or ""), model_name):
+                existing["provider"] = provider
+                if card.get("capabilities"):
+                    existing["capabilities"] = card.get("capabilities")
+
+        models = list(collapsed.values())
+
+        cfg = load_config()
+        dashboard_cards = _dashboard_model_matrix(cfg)
+        if dashboard_cards:
+            by_model = {str(card.get("model") or ""): card for card in models}
+            filtered_models: List[Dict[str, Any]] = []
+            for wanted in dashboard_cards:
+                model_name = wanted["model"]
+                card = dict(by_model.get(model_name) or {
+                    "model": model_name,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "reasoning_tokens": 0,
+                    "estimated_cost": 0,
+                    "actual_cost": 0,
+                    "sessions": 0,
+                    "api_calls": 0,
+                    "tool_calls": 0,
+                    "last_used_at": None,
+                    "avg_tokens_per_session": 0,
+                    "capabilities": _capabilities_for(wanted["provider"], model_name),
+                })
+                card["provider"] = wanted["provider"]
+                card["available_providers"] = list(wanted["available_providers"])
+                filtered_models.append(card)
+            models = filtered_models
 
         totals_cur = db._conn.execute("""
             SELECT COUNT(DISTINCT model) as distinct_models,
@@ -2846,6 +3102,18 @@ async def get_models_analytics(days: int = 30):
             FROM sessions WHERE started_at > ? AND model IS NOT NULL AND model != ''
         """, (cutoff,))
         totals = dict(totals_cur.fetchone())
+        if dashboard_cards:
+            totals.update({
+                "distinct_models": len(models),
+                "total_input": sum((m.get("input_tokens") or 0) for m in models),
+                "total_output": sum((m.get("output_tokens") or 0) for m in models),
+                "total_cache_read": sum((m.get("cache_read_tokens") or 0) for m in models),
+                "total_reasoning": sum((m.get("reasoning_tokens") or 0) for m in models),
+                "total_estimated_cost": sum((m.get("estimated_cost") or 0) for m in models),
+                "total_actual_cost": sum((m.get("actual_cost") or 0) for m in models),
+                "total_sessions": sum((m.get("sessions") or 0) for m in models),
+                "total_api_calls": sum((m.get("api_calls") or 0) for m in models),
+            })
 
         return {
             "models": models,
